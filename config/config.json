@@ -1,9 +1,8 @@
 {
-  "activate_voice_input_profile": true,
-  "app_log_enabled": false,
+  "app_log_enabled": true,
   "audio_ducking_enabled": true,
   "close_behavior": "hide_to_tray",
-  "diagnostic_trace_enabled": false,
+  "diagnostic_trace_enabled": true,
   "disable_audio_sending": true,
   "hid_helper_setup_prompted_offer_id": "",
   "launch_bridge_on_app_start": true,
@@ -51,7 +50,7 @@
             "source": "default"
           },
           "wetype": {
-            "hold": "ctrl+shift+f9",
+            "hold": "ralt+rctrl",
             "source": "manual"
           }
         },
@@ -123,5 +122,6 @@
     }
   },
   "schema_version": 17,
+  "voice_input_profile_mode": "persistent",
   "voice_physical_key": "lwin"
 }

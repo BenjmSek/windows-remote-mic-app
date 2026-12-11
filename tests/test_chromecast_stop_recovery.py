@@ -204,6 +204,20 @@ class FinishTests(unittest.TestCase):
         self.assertEqual(self.run_finish(), ('requested', 'capture_ended', 0))
         self._send.assert_called_once_with(99)
 
+    def test_wechat_3_0_4_16_and_3x_builds_are_verified_with_title_selector(self):
+        upstream_3x = {
+            "df84ba7a6fe51156360ff739a944b83e090baecfa38b368c65a5616bf75d7898",  # 3.0.2.36
+            "50e9b3818ea2cfcacab558b1f39f4d22f9ce61f7b182b8cd1d56b3bedff93d96",  # 3.0.2.39
+            "9b3b39493eca671b5362cab8e77d763099049989908e568cd63b847d8bd5b2d8",  # 3.0.3.6
+            "6ea7ad4374eccf399c54545dda1a8b96715d6f2a72d137c8852e27c9df922a69",  # 3.0.3.8
+            "ca6a28ad11f1918f72e4eaf2e2b8224a3f55686a08bad6962c6206d31a51210a",  # 3.0.3.11
+            "99067a1f5b3ee6893b323b34e32b5fddf527e02ce0819a8e1ccefbfcff4fae94",  # 3.0.4.12
+            "4cf22b4fa9d3de8cacd691b1de50ed37ce0cc92c3a1994292ae9d9df1bb65dcf",  # 3.0.4.16
+        }
+        for digest in upstream_3x:
+            self.assertIn(digest, finish._VERIFIED)
+            self.assertTrue(finish._VERIFIED[digest])
+
     def test_each_verified_build_preserves_its_selector_through_bind_and_finish(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder, 'wetype_update.exe')

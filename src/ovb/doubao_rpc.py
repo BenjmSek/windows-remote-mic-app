@@ -13,6 +13,7 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import os
+import struct
 import sys
 import threading
 from functools import lru_cache
@@ -50,6 +51,28 @@ _DOUBAO_10023_HOOK_LAYOUT = (0x7DDD90, 0x7DF19D, 0x7DF1A3, 0, 0)
 # FF 15 rel32 reversing to the IAT slot. The other FF 15 site is the cleanup
 # path [0x7EF3C0,0x7EFA4C) which restores rsp then returns.
 _DOUBAO_11112_HOOK_LAYOUT = (0x7ED410, 0x7EE81D, 0x7EE823, 0, 0)
+# 1.1.1.13 is byte-for-byte the same callback layout as 1.1.1.12: the callback
+# [0x7ED410,0x7EE927) still has its single FF 15 forward at 0x7EE81D (+0x140D),
+# the IAT slot is still 0x16893E8, and the entry/forward byte signatures match.
+# Only the three binary digests changed (silent self-update). Verified statically
+# on the real binaries: no attach, no IME launch.
+_DOUBAO_11113_HOOK_LAYOUT = (0x7ED410, 0x7EE81D, 0x7EE823, 0, 0)
+# 1.1.3.7 rewrote the callbacks again (not a plain .text slide) and, unlike
+# earlier builds, registers TWO low-level hooks. Both call CallNextHookEx
+# through the same IAT slot 0x18156B0 and have near-identical forward
+# sequences, so a "unique FF 15 signature" alone picks the WRONG one:
+#   - 0x82137b SetWindowsHookExW(idHook=0xD WH_KEYBOARD_LL, lpfn=0x828870)
+#   - 0x828cae SetWindowsHookExW(idHook=0xE WH_MOUSE_LL,   lpfn=0x829710)
+# The first v0.2.7 layout used 0x829710 (the MOUSE callback); its forward
+# signature carried a unique rel32 and beat the "unique signature" check, but
+# injected lctrl/lalt are keyboard events delivered to the KEYBOARD callback,
+# so the hook never saw them and the INJECTED flag was never cleared in IME.
+# The keyboard callback 0x828870 is proven by its prologue reading
+# KBDLLHOOKSTRUCT: `cmp dword [r8], 0x1B` (vkCode) and `test byte [r8+8],0x10`
+# (flags & LLKHF_INJECTED). Its single FF 15 forward at 0x828C41 reverses to
+# the same CallNextHookEx slot; .pdata function is [0x828870,0x828C70).
+# Signature-based inheritance correctly fails closed here, so be explicit.
+_DOUBAO_1137_HOOK_LAYOUT = (0x828870, 0x828C41, 0x828C47, 0, 0)
 _VERIFIED_IME_SERVICE_BUILDS = {
     "94b17bdca571ac3cd2dafa687b4cb8e3a789cda9d044276483003b0a9e8f77a6":
         _DOUBAO_0900_HOOK_LAYOUT,
@@ -63,6 +86,10 @@ _VERIFIED_IME_SERVICE_BUILDS = {
         _DOUBAO_10023_HOOK_LAYOUT,
     "68a7642e6d590fc7dc1488d446fde3fdd1cc2ceb978951f76a48c24d48f82b06":
         _DOUBAO_11112_HOOK_LAYOUT,
+    "18b9ee6f4ace0bbf5d3619c2a8a2c9fa8db8027ba568a6d6960f6a54b2d380b2":
+        _DOUBAO_11113_HOOK_LAYOUT,
+    "d47bde1bf082d8a67d3a34673bfeeb7f46f8ce25283cc314352d94e9eb8d2813":
+        _DOUBAO_1137_HOOK_LAYOUT,
 }
 # These gates belong to the same exact build as the callback, not just the
 # same version label. Both are checked in loaded memory before any hook.
@@ -91,9 +118,18 @@ _VERIFIED_FORWARD_ONLY_SIGNATURES = {
         bytes.fromhex("4C 8B DC 53 56 57 41 54 41 55 41 56 41 57 48 81 EC B0 0A"),
         bytes.fromhex("FF 15 7D 72 DE 00 48 8B D8 48 8D 8C 24 20 07 00 00 E8 1D 88 FF FF"),
     ),
+    # 1.1.1.13 shares this exact layout tuple (and therefore these signatures).
     _DOUBAO_11112_HOOK_LAYOUT: (
         bytes.fromhex("4C 8B DC 53 56 57 41 54 41 55 41 56 41 57 48 81 EC B0 0A"),
         bytes.fromhex("FF 15 C5 AB E9 00 48 8B D8 48 8D 8C 24 20 07 00 00 E8 1D 88 FF FF"),
+    ),
+    # 1.1.3.7: signatures of the KEYBOARD callback 0x828870 (WH_KEYBOARD_LL,
+    # verified by cmp [r8],0x1B / test [r8+8],0x10), NOT the mouse callback
+    # 0x829710 that v0.2.7 mistakenly used. forward @ 0x828C41 has rel32
+    # 0xFECA69 -> IAT slot 0x18156B0 (CallNextHookEx). Entry is unique in .text.
+    _DOUBAO_1137_HOOK_LAYOUT: (
+        bytes.fromhex("40 55 53 56 57 41 54 41 56 41 57 48 8D AC 24 90 FE FF FF 48"),
+        bytes.fromhex("FF 15 69 CA FE 00 48 8B 8D 50 01 00 00 48 33 CC E8 DA 76 DC 00"),
     ),
 }
 _VERIFIED_VOICE_STOP_BUILDS = {
@@ -135,6 +171,23 @@ _VERIFIED_VOICE_STOP_BUILDS = {
         # 1.1.1.12 keeps the forward-only callback and the same first-800-ms
         # guard, so the native stop button still needs wParam=1.
         # VERIFY ON DEVICE before relying on it.
+        1,
+    ),
+    "b8c5184e99c0c748329705cba9b884f370eee4cf89238fdfa9573432cd904dec": (
+        "18b9ee6f4ace0bbf5d3619c2a8a2c9fa8db8027ba568a6d6960f6a54b2d380b2",
+        "1c17c152f8d70d01c217ce63045de9b44b80607ee849a08f11c6af5a72a6c13c",
+        # 1.1.1.13 only changed the three digests; the forward-only callback
+        # and the first-800-ms stop guard are unchanged from 1.1.1.12.
+        # VERIFY ON DEVICE before relying on wParam=1.
+        1,
+    ),
+    "97b233b8cf15617b954d6820acb3594cbde9963d8fb4be1be674b4f26093ba95": (
+        "d47bde1bf082d8a67d3a34673bfeeb7f46f8ce25283cc314352d94e9eb8d2813",
+        "9bf6cfa08468d9149cb39ee4bd499e50c3b6b1507ad1054f8bf50b190a8dd543",
+        # 1.1.3.7 keeps the forward-only callback; the native stop button
+        # still needs wParam=1 to bypass the first-800-ms guard. New layout
+        # has no sibling build, so signature inheritance cannot supply this.
+        # VERIFY ON DEVICE before relying on wParam=1.
         1,
     ),
 }
@@ -179,6 +232,211 @@ def _module_sha256(path: str) -> str:
     """Hash the current module contents at every verification boundary."""
 
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def _pe_sections(data: bytes) -> Optional[list[tuple[str, int, int, int, int]]]:
+    """Parse PE section headers with the standard library only.
+
+    Returns ``(name, virtual_address, virtual_size, raw_offset, raw_size)``
+    tuples. Importing pefile is deliberately avoided: the user's runtime must
+    not gain a new dependency just to recognise a silent IME update.
+    """
+    try:
+        if len(data) < 0x40 or data[:2] != b"MZ":
+            return None
+        pe_offset = struct.unpack_from("<I", data, 0x3C)[0]
+        if pe_offset + 24 > len(data) or data[pe_offset:pe_offset + 4] != b"PE\0\0":
+            return None
+        coff = pe_offset + 4
+        section_count = struct.unpack_from("<H", data, coff + 2)[0]
+        optional_size = struct.unpack_from("<H", data, coff + 16)[0]
+        section_table = coff + 20 + optional_size
+        if section_count == 0 or section_count > 256:
+            return None
+        sections: list[tuple[str, int, int, int, int]] = []
+        for index in range(section_count):
+            offset = section_table + index * 40
+            if offset + 40 > len(data):
+                return None
+            name = data[offset:offset + 8].rstrip(b"\0").decode("latin-1")
+            virtual_size, virtual_address, raw_size, raw_offset = struct.unpack_from(
+                "<IIII", data, offset + 8
+            )
+            sections.append(
+                (name, virtual_address, virtual_size, raw_offset, raw_size)
+            )
+        return sections
+    except (struct.error, IndexError, ValueError, UnicodeDecodeError):
+        return None
+
+
+def _pe_rva_to_offset(
+    sections: list[tuple[str, int, int, int, int]], rva: int
+) -> Optional[int]:
+    for _name, virtual_address, virtual_size, raw_offset, raw_size in sections:
+        span = max(virtual_size, raw_size)
+        if virtual_address <= rva < virtual_address + span:
+            offset = raw_offset + (rva - virtual_address)
+            return offset
+    return None
+
+
+def _pe_import_iat_slots(data: bytes, sections: list[tuple[str, int, int, int, int]],
+                         image_base: int) -> set[int]:
+    """RVAs of imported functions whose name is in ``wanted``."""
+    wanted = {"CallNextHookEx"}
+    try:
+        pe_offset = struct.unpack_from("<I", data, 0x3C)[0]
+        coff = pe_offset + 4
+        optional_size = struct.unpack_from("<H", data, coff + 16)[0]
+        optional = coff + 20
+        magic = struct.unpack_from("<H", data, optional)[0]
+        # PE32+ has 16 data directories starting at offset 112; PE32 at 96.
+        directory_offset = optional + (112 if magic == 0x20B else 96)
+        import_rva = struct.unpack_from("<I", data, directory_offset + 8)[0]
+        if not import_rva:
+            return set()
+        descriptor_offset = _pe_rva_to_offset(sections, import_rva)
+        if descriptor_offset is None:
+            return set()
+        slots: set[int] = set()
+        for index in range(256):  # bound by IMAGE_IMPORT_DESCRIPTOR count
+            entry = descriptor_offset + index * 20
+            if entry + 20 > len(data):
+                break
+            original_thunk, _stamp, _chain, name_rva, first_thunk = struct.unpack_from(
+                "<IIIII", data, entry
+            )
+            if not (original_thunk or first_thunk or name_rva):
+                break
+            name_offset = _pe_rva_to_offset(sections, name_rva)
+            if name_offset is None:
+                continue
+            end = data.find(b"\0", name_offset)
+            if end < 0:
+                continue
+            dll_name = data[name_offset:end].decode("latin-1").lower()
+            if not dll_name.endswith("user32.dll"):
+                continue
+            lookup_rva = original_thunk or first_thunk
+            lookup_offset = _pe_rva_to_offset(sections, lookup_rva)
+            thunk_offset = _pe_rva_to_offset(sections, first_thunk)
+            if lookup_offset is None or thunk_offset is None:
+                continue
+            width = 8 if magic == 0x20B else 4
+            ordinal_flag = 1 << (width * 8 - 1)
+            for slot_index in range(4096):
+                lookup = lookup_offset + slot_index * width
+                thunk = thunk_offset + slot_index * width
+                if lookup + width > len(data) or thunk + width > len(data):
+                    break
+                value = (
+                    struct.unpack_from("<Q", data, lookup)[0]
+                    if width == 8
+                    else struct.unpack_from("<I", data, lookup)[0]
+                )
+                if value == 0:
+                    break
+                if value & ordinal_flag:
+                    continue
+                hint_offset = _pe_rva_to_offset(sections, value)
+                if hint_offset is None or hint_offset + 2 >= len(data):
+                    continue
+                name_end = data.find(b"\0", hint_offset + 2)
+                if name_end < 0:
+                    continue
+                symbol = data[hint_offset + 2:name_end].decode("latin-1")
+                if symbol in wanted:
+                    slots.add(first_thunk + slot_index * width)
+        return slots
+    except (struct.error, IndexError, ValueError, UnicodeDecodeError):
+        return set()
+
+
+def _infer_forward_only_layout(
+    path: str,
+) -> Optional[tuple[tuple[int, int, int, int, int], bytes, bytes]]:
+    """Recognise a known callback template by byte signatures, not by hash.
+
+    Returns ``(layout, entry_signature, forward_signature)`` only when the
+    whole template is found exactly once and its ``FF 15`` call resolves to the
+    import table's ``CallNextHookEx`` slot. Any ambiguity fails closed. This is
+    purely static: no Frida attach, no IME launch.
+    """
+    try:
+        data = Path(path).read_bytes()
+    except OSError:
+        return None
+    sections = _pe_sections(data)
+    if sections is None:
+        return None
+    text = next((s for s in sections if s[0] == ".text"), None)
+    if text is None:
+        return None
+    _text_name, text_rva, _text_vsize, text_raw, text_raw_size = text
+    if text_raw + text_raw_size > len(data):
+        return None
+    text_bytes = data[text_raw:text_raw + text_raw_size]
+
+    pe_offset = struct.unpack_from("<I", data, 0x3C)[0]
+    coff = pe_offset + 4
+    optional = coff + 20
+    magic = struct.unpack_from("<H", data, optional)[0]
+    image_base = (
+        struct.unpack_from("<Q", data, optional + 24)[0]
+        if magic == 0x20B
+        else struct.unpack_from("<I", data, optional + 28)[0]
+    )
+    iat_slots = _pe_import_iat_slots(data, sections, image_base)
+    if not iat_slots:
+        return None
+
+    for template_layout, (entry_sig, forward_sig) in (
+        _VERIFIED_FORWARD_ONLY_SIGNATURES.items()
+    ):
+        # Entry must occur exactly once; more than one means we cannot know
+        # which site is the callback and must not guess.
+        positions: list[int] = []
+        start = 0
+        while len(positions) < 2:
+            found = text_bytes.find(entry_sig, start)
+            if found < 0:
+                break
+            positions.append(found)
+            start = found + 1
+        if len(positions) != 1:
+            continue
+        callback_rva = text_rva + positions[0]
+        template_callback, template_forward, template_continue, _, _ = template_layout
+        forward_rva = callback_rva + (template_forward - template_callback)
+        forward_offset = _pe_rva_to_offset(sections, forward_rva)
+        if forward_offset is None or forward_offset + len(forward_sig) > len(data):
+            continue
+
+        # The rel32 in `FF 15 rel32` changes with the IAT slot address. Compare
+        # the invariant bytes only, then reverse the rel32 independently.
+        if forward_sig[:2] != b"\xFF\x15" or data[forward_offset:forward_offset + 2] != b"\xFF\x15":
+            continue
+        if data[forward_offset + 6:forward_offset + len(forward_sig)] != forward_sig[6:]:
+            continue
+        rel32 = struct.unpack_from("<i", data, forward_offset + 2)[0]
+        slot_rva = forward_rva + 6 + rel32
+        if slot_rva not in iat_slots:
+            continue
+
+        inferred = (
+            callback_rva,
+            forward_rva,
+            forward_rva + 6,
+            0,
+            0,
+        )
+        # A shifted template is only acceptable if the forward continuation
+        # still sits at the same offset from the callback entry.
+        if inferred[2] - inferred[0] != template_continue - template_callback:
+            continue
+        return inferred, entry_sig, forward_sig
+    return None
 
 
 def _shortcut_vks_to_suppress(vk_codes: Sequence[int]) -> tuple[int, ...]:
@@ -389,7 +647,7 @@ RpcFunction = Callable[..., int]
 class DoubaoPhysicalizer:
     """Clear the injected marker only inside the verified Doubao callback."""
 
-    def __init__(self) -> None:
+    def __init__(self, log: Optional[Callable[[int, str, tuple[Any, ...]], None]] = None) -> None:
         self._lock = threading.RLock()
         self._session = None
         self._script = None
@@ -402,6 +660,7 @@ class DoubaoPhysicalizer:
         self._generation = 0
         self._expectation_sequence = 0
         self._marker_expectations: dict[int, dict[str, Any]] = {}
+        self._log = log
 
     @property
     def status(self) -> str:
@@ -506,11 +765,25 @@ class DoubaoPhysicalizer:
         except OSError:
             return None
         layout = _VERIFIED_IME_SERVICE_BUILDS.get(digest)
+        source = "hash"
+        if layout is None:
+            inferred = _infer_forward_only_layout(str(module_path))
+            if inferred is not None:
+                layout, entry_sig, forward_sig = inferred
+                # Register only after all static gates passed, so the Frida
+                # script's hasBytes + IAT checks still run against this exact
+                # binary. Other builds in the process are unaffected.
+                _VERIFIED_IME_SERVICE_BUILDS[digest] = layout
+                _VERIFIED_FORWARD_ONLY_SIGNATURES.setdefault(
+                    layout, (entry_sig, forward_sig)
+                )
+                source = "signature"
         _trace(
             "doubao_module_verification",
             module_name=module_path.name,
             sha256=digest,
             verified=layout is not None,
+            source=source,
             callback_rva=int(layout[0]) if layout is not None else -1,
             early_forward_rva=int(layout[1]) if layout is not None else -1,
             decision_gate_rva=int(layout[3]) if layout is not None and layout[3] else -1,
@@ -561,6 +834,32 @@ class DoubaoPhysicalizer:
             finally:
                 _trace("doubao_probe_cleanup", script_unloaded=unloaded)
 
+    def _emit_confirmation_log(self, level: int, message: str, *args: Any) -> None:
+        """Optional normal-log sink, injectable so a missing Doubao install
+        never requires importing the logging stack.
+
+        NOTE: marker expectations are NOT a hook-health signal and are no
+        longer emitted here. The marker is produced only by rewrite #2 (inside
+        ImeService.exe), which deliberately returns early for keys already
+        cleaned by rewrite #1 in our own process -- the normal case. A timeout
+        therefore says nothing about whether the keyboard hook saw the key.
+        Diagnostics go to ``_trace`` only; OMET (vk=0xFC, extra=0x4F4D4554) is
+        the signal that actually tells whether Doubao responded to the hotkey.
+        """
+        log = self._log
+        if log is None:
+            try:
+                from . import logging_setup  # noqa: F401 - registers the ovb logger
+                import logging
+
+                log = logging.getLogger("ovb").log
+            except Exception:
+                return
+        try:
+            log(level, message, *args)
+        except Exception:
+            pass
+
     def _finish_marker_expectation(self, token: int, result: str) -> None:
         with self._lock:
             expectation = self._marker_expectations.pop(int(token), None)
@@ -569,11 +868,23 @@ class DoubaoPhysicalizer:
             timer = expectation.get("timer")
             if result != "timeout" and timer is not None:
                 timer.cancel()
+        received = int(expectation["received"])
+        expected = int(expectation["expected"])
+        phase = str(expectation["phase"])
+        # Marker expectations used to be surfaced on the normal log as:
+        #   confirmed -> INFO "Doubao hook acknowledged injected voice keys"
+        #   timeout   -> WARNING "Doubao hook did NOT acknowledge ... voice
+        #                panel may not open after a Doubao update"
+        # Both were removed: a timeout is the EXPECTED case (rewrite #1 in our
+        # own process already cleared INJECTED, so the in-process fallback #2
+        # never emits a marker), so the WARNING fired on every healthy press
+        # and misled triage into thinking the hook had failed. Keep it in
+        # trace only; see references/注入键观测与排障.md.
         _trace(
             "doubao_marker_expectation",
-            phase=str(expectation["phase"]),
-            expected=int(expectation["expected"]),
-            received=int(expectation["received"]),
+            phase=phase,
+            expected=expected,
+            received=received,
             result=str(result),
             **dict(expectation.get("context") or {}),
         )
@@ -1062,9 +1373,37 @@ def _verified_voice_stop_layout(dll_path: str) -> Optional[tuple[str, str, int]]
             or "doubaoime" not in str(path.parent).casefold()
         ):
             return None
-        expected = _VERIFIED_VOICE_STOP_BUILDS.get(_module_sha256(str(path)))
+        rpc_digest = _module_sha256(str(path))
+        expected = _VERIFIED_VOICE_STOP_BUILDS.get(rpc_digest)
+        source = "hash"
         if expected is None:
-            return None
+            # Silent IME updates change all three digests at once. Accept a
+            # new rpc.dll only when its sibling ImeService.exe resolves to an
+            # already-verified callback template (hash or static signature),
+            # and inherit the stop wParam from a known build of that same
+            # layout. A forged rpc.dll with an unverified service is rejected.
+            service = path.with_name(_IME_SERVICE_NAME)
+            service_layout = DoubaoPhysicalizer._verified_hook_layout(str(service))
+            if service_layout is None:
+                return None
+            inherited_wparam: Optional[int] = None
+            for known_rpc_hash, known in _VERIFIED_VOICE_STOP_BUILDS.items():
+                if (
+                    _VERIFIED_IME_SERVICE_BUILDS.get(known[0]) == service_layout
+                    and known_rpc_hash != rpc_digest
+                ):
+                    inherited_wparam = int(known[2])
+                    break
+            if inherited_wparam is None:
+                return None
+            try:
+                service_hash = _module_sha256(str(service))
+                tsf_hash = _module_sha256(str(path.with_name(_TSF_CORE_NAME)))
+            except OSError:
+                return None
+            expected = (service_hash, tsf_hash, inherited_wparam)
+            _VERIFIED_VOICE_STOP_BUILDS[rpc_digest] = expected
+            source = "signature"
         service_hash, tsf_hash, _stop_wparam = expected
         if (
             _module_sha256(str(path.with_name(_IME_SERVICE_NAME))) == service_hash

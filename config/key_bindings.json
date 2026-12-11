@@ -12,8 +12,11 @@
             "kind": "arrow_down"
           },
           "home": {
-            "keys": [],
-            "kind": "system_volume_mute"
+            "keys": [
+              "lctrl",
+              "w"
+            ],
+            "kind": "key_combo"
           },
           "input_source": {
             "keys": [
@@ -67,7 +70,7 @@
           },
           "youtube": {
             "keys": [
-              "comma"
+              "space"
             ],
             "kind": "key_combo"
           }

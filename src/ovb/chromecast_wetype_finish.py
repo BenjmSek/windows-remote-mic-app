@@ -20,6 +20,13 @@ _VERIFIED = {
     "7aae1bd693bd1e94fd2da9ccf577c8c92bfa88d87b719df3b9330fa81d19c292": False,  # 2.1.4.6
     "99ee9c3b517275c3be1ac6bc941a70d78ee7bc1139dba1bf9df9275d7de4d1ab": False,  # 2.1.4.10
     "30c235d59ca403c0fdad6c1cae57001d450fc71c5bbcf2e48d59d4d0a82dbffe": True,  # 3.0.0.38
+    "df84ba7a6fe51156360ff739a944b83e090baecfa38b368c65a5616bf75d7898": True,  # 3.0.2.36
+    "50e9b3818ea2cfcacab558b1f39f4d22f9ce61f7b182b8cd1d56b3bedff93d96": True,  # 3.0.2.39
+    "9b3b39493eca671b5362cab8e77d763099049989908e568cd63b847d8bd5b2d8": True,  # 3.0.3.6
+    "6ea7ad4374eccf399c54545dda1a8b96715d6f2a72d137c8852e27c9df922a69": True,  # 3.0.3.8
+    "ca6a28ad11f1918f72e4eaf2e2b8224a3f55686a08bad6962c6206d31a51210a": True,  # 3.0.3.11
+    "99067a1f5b3ee6893b323b34e32b5fddf527e02ce0819a8e1ccefbfcff4fae94": True,  # 3.0.4.12
+    "4cf22b4fa9d3de8cacd691b1de50ed37ce0cc92c3a1994292ae9d9df1bb65dcf": True,  # 3.0.4.16
 }
 STOP_WINDOW_SECONDS = 1.0
 BIND_WINDOW_SECONDS = 1.0
@@ -28,8 +35,8 @@ BIND_POLL_SECONDS = .25
 # WeTypeVoiceOwnUi. Only VoiceBridge's Flutter window is a finish target;
 # the ordinary settings window shares this class but does not have the mark.
 _VOICE_WINDOW_CLASS = "wetype.flutter.setting"
-# 3.0.0.38 also marks summary windows of this class. Preserve the older
-# builds' selector; require the ordinary VoiceBridge title only for this build.
+# Verified 3.x builds also mark summary windows of this class, so they
+# require the ordinary VoiceBridge title in addition to the class and mark.
 _VOICE_WINDOW_TITLE = "语音输入"
 
 

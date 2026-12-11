@@ -91,7 +91,9 @@ class VoiceShortcutSession:
         self.doubao_control = wetype_control_windows.DoubaoVoiceControl(
             logger=self.logger,
         )
-        self.doubao_physicalizer = doubao_rpc.DoubaoPhysicalizer()
+        self.doubao_physicalizer = doubao_rpc.DoubaoPhysicalizer(
+            log=self.logger.log,
+        )
         self.chatterfly_control = chatterfly_control_windows.ChatterflyVoiceControl(
             logger=logger, on_state=self._chatterfly_state,
         )

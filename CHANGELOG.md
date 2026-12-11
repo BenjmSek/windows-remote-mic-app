@@ -4,6 +4,107 @@
 （GPL-3.0-only）的衍生版本，剥离小米 RC003 支持，仅保留 Google Chromecast 链路。
 版本号自 0.2.0 起独立编排，与上游版本号不可比。
 
+## 0.2.8 — 修正 v1.1.3.7 hook 落点 + 适配微信输入法 3.x
+
+修正 v0.2.7 的一处适配错误：当时用「entry 签名唯一命中」选回调，选中的 `0x829710`
+其实是 1.1.3.7 的 **WH_MOUSE_LL 鼠标回调**；注入的 lctrl/lalt 是键盘事件，走的是
+`0x828870`（WH_KEYBOARD_LL），hook 从未看见，故语音键失效。
+
+- **豆包 hook 落点**：`src/ovb/doubao_rpc.py` 的 `_DOUBAO_1137_HOOK_LAYOUT` 改为
+  `(0x828870, 0x828C41, 0x828C47, 0, 0)`（键盘回调 + 其 forward），签名同步换成键盘回调
+  字节。真实 1.1.3.7 二进制逐字节验证通过：entry/forward 命中、rel32 反算 IAT 槽
+  `0x18156B0`、静态推断与生成脚本落点一致。从 `SetWindowsHookExW` 的 `idHook`
+  （0xD 键盘 / 0xE 鼠标）反推 lpfn，不再用签名唯一性猜回调。
+  真机已验证：重启程序后语音键可正常唤起、语音可停、正常打字不受影响。
+- **撤销误导性日志**：撤回上一版加的 `Doubao hook did NOT acknowledge injected voice
+  keys` 普通 WARNING/INFO。marker 只由豆包进程内兜底改写 #2 产生，而 #1（本进程）通常
+  已清掉 INJECTED，#2 不触发是常态，timeout 不能证明 hook 失效。结果只保留在 trace；
+  判断豆包是否响应看 OMET（`vk=0xFC` + `extra=0x4F4D4554`）。
+- **微信输入法**：`src/ovb/chromecast_wetype_finish.py` 的 `_VERIFIED` 白名单从 3 个构建
+  扩到 10 个，补齐上游已验证的 3.0.2.36 / 3.0.2.39 / 3.0.3.6 / 3.0.3.8 / 3.0.3.11 /
+  3.0.4.12 / **3.0.4.16** 七个构建，全部沿用 3.x 的标题选择器。新增测试锁定这些哈希。
+  注：上游同时为 3.x 增加了窗口标题延迟可见的健壮性处理（`_VoiceWindowTitlePending`），
+  属独立改进、非版本适配必需，未移植。
+- **搜狗输入法**：`APP_ASAR_SHA256` 与上游一致，无需改动。
+
+未移植项（需授权，避免臆断）：上游对豆包 1.1.3.7 已放弃 Frida hook、改用 .NET 内置虚拟
+键盘（`VoiceKeyboard.dll` + HIDMaestro），本程序无该组件、本机无 .NET SDK；签名兼容小票
+（`voice_compatibility.py`，通过 GitHub 拉取动态增删白名单）改动较大，均未纳入。
+
+## 0.2.7 — 适配豆包输入法 v1.1.3.7
+
+豆包输入法于 2026-12-11 静默升级到 v1.1.3.7，语音键再次失效（日志
+`status=unsupported_version`）。与 1.1.1.13 的"只换哈希、布局不变"不同，这次回调被
+**重写**，不是平移：旧 entry/forward 签名在 v1.1.3.7 中 count=0，栈帧从 0xAB0 缩到
+0x3B0，CallNextHookEx 的 IAT 槽从 0x16893E8 移到 0x18156B0。上版新增的"同布局自动继承"
+因此正确 fail-closed（认不出新模板），需人工静态定位后补显式表项。
+
+纯静态验证（pefile 只读解析，不 attach、不启动输入法）：entry 签名在 `.text` 唯一命中
+`0x829710`；该函数的单一 `FF 15` forward 在 `0x82A197`，rel32 反算 IAT 槽 `0x18156B0`
+正是唯一的 `user32!CallNextHookEx`；`.pdata` 函数边界 `[0x829710,0x82A1C0)`；
+earlyContinue=`forward+6=0x82A19D`。另一处 FF15 属于独立 cleanup 函数，未采用。
+
+改动（全部纯新增，Frida 脚本零改动）：
+- `src/ovb/doubao_rpc.py`：新增 `_DOUBAO_1137_HOOK_LAYOUT`；
+  `_VERIFIED_IME_SERVICE_BUILDS` / `_VERIFIED_FORWARD_ONLY_SIGNATURES` /
+  `_VERIFIED_VOICE_STOP_BUILDS` 各补 1 条 v1.1.3.7 表项（voice-stop 因新 layout 无兄弟
+  build、wParam 无法继承，必须显式登记）。
+- `tests/test_doubao_rpc.py`：新增 2 例（哈希解析到新 layout + start 用新地址并卸载）。
+- `src/ovb/VERSION`：0.2.6 → 0.2.7（窗口标题自动跟随）。
+
+验证：针对性 54 例全过；真机静态闭环全成立（哈希命中、签名逐字节匹配磁盘、
+voice-stop 三文件交叉校验、Frida 三地址齐全）。需**重启程序**才会重新挂钩；voice-stop
+的 `wParam=1` 仍是静态沿用，真机确认"上一句结束立刻停"。
+
+## 0.2.6 后续修订：同布局自动继承（免逐版加白名单）
+
+新增"静态签名自动继承"层：新哈希不在白名单时，程序用纯标准库 `struct` 解析 PE
+（不引入 pefile 依赖），在 `.text` 里找已知 entry 签名必须**唯一**命中，再用该 layout
+的相对偏移定位 forward、比对骨架字节（忽略随 IAT 槽变化的 rel32），并由 `FF 15` rel32
+反算 IAT 槽、确认落在该 PE 导入表的 `user32!CallNextHookEx` 槽位。四关全过才认定同一模板，
+动态注册进内存白名单，Frida 原有的 `hasBytes` + IAT 反算校验照常执行——静态认错也挂不上。
+voice-stop 同样支持继承：仅当同目录 `ImeService.exe` 已能解析为已验证 layout 时接受新
+rpc.dll，wParam 从同 layout 的已知 build 继承。
+
+效果：豆包将来再做"布局不变、只换哈希"的静默更新，程序自己认，不用改代码、不用加白名单、
+不用升版本；只有回调真被重写（如 1.0.0.23 那种）才需要人工静态验证一次。
+任何歧义（entry 多处命中、IAT 对不上、非 PE）一律 fail-closed。
+
+- `src/ovb/doubao_rpc.py` —— 新增 `_pe_sections` / `_pe_rva_to_offset` /
+  `_pe_import_iat_slots` / `_infer_forward_only_layout`；`_verified_hook_layout` 与
+  `_verified_voice_stop_layout` 增加签名继承分支；诊断 trace 增加 `source=hash|signature`。
+- `tests/test_doubao_rpc.py` —— 新增 3 例（未列名构建识别、非 PE fail-closed、
+  未知 rpc 拒绝边界随继承分支调整）。
+
+真机闭环：临时移除 1.1.1.13 全部白名单条目后，hook layout 与 voice-stop 仍靠签名自动认出，
+Frida 脚本的 entry 字节校验与 IAT 反算校验均保留。
+
+## 0.2.6 — 适配豆包输入法 v1.1.1.13
+
+豆包输入法在 2026-12-02 自行静默升级到 v1.1.1.13，新的 `ImeService.exe`
+sha256 不在白名单，物理化器判定 `unsupported_version` → adapter lost，语音键失效
+（左 Win 与遥控器语音键都在程序内检测成功、但无法唤起豆包语音；静音键正常）。
+
+静态验证（pefile 只读解析，不 attach、不启动输入法）确认：**回调布局没有变** ——
+回调 `[0x7ED410,0x7EE927)`、唯一 `FF 15` forward `0x7EE81D`（+0x140D）、
+`CallNextHookEx` IAT 槽 `0x16893E8`、entry/forward 字节签名以及 `.pdata` 函数边界和
+`sub rsp 0xAB0` 栈帧，全部与 v1.1.1.12 逐字节相同；另一处 `FF 15` 在 cleanup 路径
+（已排除）。变的只是三个二进制的哈希。
+
+纯新增，不破坏旧版本：
+
+- `src/ovb/doubao_rpc.py` —— 新增 `_DOUBAO_11113_HOOK_LAYOUT`（与 11112 同值）、
+  `_VERIFIED_IME_SERVICE_BUILDS` 与 `_VERIFIED_VOICE_STOP_BUILDS` 各一条。
+  Frida 脚本零改动（IAT 槽由 `FF 15` rel32 动态反算）。
+- `tests/test_doubao_rpc.py` —— 新增 2 例（哈希解析 + start/unload 生命周期）。
+- `src/ovb/VERSION` —— 0.2.5 → 0.2.6（面板标题自动跟随）。
+
+三文件 sha256：`ImeService.exe 18b9ee6f…` / `rpc.dll b8c5184e…` / `tsf-oime-core.dll 1c17c152…`。
+
+验证：针对性 50 例全过；真机静态闭环（哈希命中、entry/forward 字节匹配磁盘、
+voice-stop 三文件交叉校验、实际解析到 v1.1.1.13/rpc.dll）全部成立。
+**需重启程序**才会重新挂钩；wParam=1 的 voice-stop 快速停止仍待真机确认。
+
 ## 0.2.5 — 修复 GitHub issue #5（虚拟线缆 DirectSound 静音）
 
 版本号 `0.2.4` → `0.2.5`（`src/ovb/VERSION`，单一来源，面板标题自动跟随）。三层修复：

@@ -76,9 +76,13 @@ class DoubaoRpcTests(unittest.TestCase):
         path = r"C:\Program Files\DoubaoIME\rpc.dll"
         with mock.patch.object(
             doubao_rpc, "_module_sha256", return_value="unverified"
-        ) as digest:
+        ) as digest, mock.patch.object(
+            doubao_rpc.DoubaoPhysicalizer, "_verified_hook_layout", return_value=None
+        ):
             self.assertFalse(doubao_rpc._verified_voice_stop_build(path))
-            digest.assert_called_once_with(path)
+            # Unknown rpc.dll is still rejected; inheritance now also checks
+            # the sibling ImeService.exe before failing closed.
+            self.assertIn(mock.call(path), digest.call_args_list)
         with mock.patch.object(
             doubao_rpc, "_module_sha256", side_effect=OSError("missing")
         ):
@@ -498,6 +502,138 @@ class DoubaoPhysicalizerTests(unittest.TestCase):
         script.unload.assert_called_once()
         session.detach.assert_called_once()
 
+    def test_11113_hash_resolves_to_the_same_forward_only_layout(self):
+        digest = "18b9ee6f4ace0bbf5d3619c2a8a2c9fa8db8027ba568a6d6960f6a54b2d380b2"
+        self.assertEqual(
+            doubao_rpc._VERIFIED_IME_SERVICE_BUILDS.get(digest),
+            doubao_rpc._DOUBAO_11112_HOOK_LAYOUT,
+        )
+        with mock.patch.object(doubao_rpc, "_module_sha256", return_value=digest):
+            self.assertEqual(
+                doubao_rpc.DoubaoPhysicalizer._verified_hook_layout(
+                    r"C:\Program Files\DoubaoIME\versions\v1.1.1.13\ImeService.exe"
+                ),
+                doubao_rpc._DOUBAO_11113_HOOK_LAYOUT,
+            )
+        self.assertIn(
+            doubao_rpc._DOUBAO_11113_HOOK_LAYOUT,
+            doubao_rpc._VERIFIED_FORWARD_ONLY_SIGNATURES,
+        )
+
+    def test_1137_hash_resolves_to_its_own_rewritten_layout(self):
+        digest = "d47bde1bf082d8a67d3a34673bfeeb7f46f8ce25283cc314352d94e9eb8d2813"
+        self.assertEqual(
+            doubao_rpc._VERIFIED_IME_SERVICE_BUILDS.get(digest),
+            doubao_rpc._DOUBAO_1137_HOOK_LAYOUT,
+        )
+        # 1.1.3.7 genuinely rewrote the callback: its layout is distinct from
+        # the 1.1.1.x forward-only layout, so signature inheritance must not
+        # silently collapse it onto the old one.
+        self.assertNotEqual(
+            doubao_rpc._DOUBAO_1137_HOOK_LAYOUT,
+            doubao_rpc._DOUBAO_11112_HOOK_LAYOUT,
+        )
+        with mock.patch.object(doubao_rpc, "_module_sha256", return_value=digest):
+            self.assertEqual(
+                doubao_rpc.DoubaoPhysicalizer._verified_hook_layout(
+                    r"C:\Program Files\DoubaoIME\versions\v1.1.3.7\ImeService.exe"
+                ),
+                doubao_rpc._DOUBAO_1137_HOOK_LAYOUT,
+            )
+        self.assertIn(
+            doubao_rpc._DOUBAO_1137_HOOK_LAYOUT,
+            doubao_rpc._VERIFIED_FORWARD_ONLY_SIGNATURES,
+        )
+        # voice-stop needs an explicit entry: 1.1.3.7 has no sibling build
+        # with the same layout, so wParam cannot be inherited.
+        self.assertIn(
+            "97b233b8cf15617b954d6820acb3594cbde9963d8fb4be1be674b4f26093ba95",
+            doubao_rpc._VERIFIED_VOICE_STOP_BUILDS,
+        )
+
+    def test_1137_start_uses_verified_forward_and_unloads(self):
+        script = _ready_script()
+        session = mock.Mock()
+        session.create_script.return_value = script
+        self.processes.return_value = [types.SimpleNamespace(pid=46600, name="ImeService.exe")]
+        fake_frida = types.SimpleNamespace(attach=mock.Mock(return_value=session))
+        physicalizer = doubao_rpc.DoubaoPhysicalizer()
+        with mock.patch.dict(sys.modules, {"frida": fake_frida}), mock.patch.object(
+            physicalizer, "_probe_module",
+            return_value=r"C:\Program Files\DoubaoIME\versions\v1.1.3.7\ImeService.exe",
+        ), mock.patch.object(doubao_rpc, "_module_sha256",
+            return_value="d47bde1bf082d8a67d3a34673bfeeb7f46f8ce25283cc314352d94e9eb8d2813",
+        ):
+            self.assertTrue(physicalizer.start((0xA3, 0x4C)))
+        source = session.create_script.call_args.args[0]
+        # v0.2.7 hooked 0x829710, which is the WH_MOUSE_LL callback. Injected
+        # lctrl/lalt arrive as keyboard events on WH_KEYBOARD_LL (0x828870),
+        # so the hook never saw them. Guard both the new target and the stale
+        # mouse-callback addresses.
+        for address in ("828870", "828C41", "828C47"):
+            self.assertIn(f"module.base.add(0x{address})", source)
+        for stale in ("829710", "82A197", "82A19D"):
+            self.assertNotIn(f"module.base.add(0x{stale})", source)
+        self.assertNotIn("consumedStackOffset", source)
+        self.assertEqual(physicalizer.status, "active")
+        physicalizer.stop()
+        script.unload.assert_called_once()
+        session.detach.assert_called_once()
+
+    @unittest.skipUnless(
+        Path(r"C:\Program Files\DoubaoIME\versions\v1.1.1.13\ImeService.exe").is_file(),
+        "requires the locally installed Doubao v1.1.1.13 binary",
+    )
+    def test_signature_inheritance_recognises_unlisted_build(self):
+        # Simulate a future silent update: the hash is absent from the
+        # whitelist, but the callback template is byte-identical.
+        service = r"C:\Program Files\DoubaoIME\versions\v1.1.1.13\ImeService.exe"
+        digest = "18b9ee6f4ace0bbf5d3619c2a8a2c9fa8db8027ba568a6d6960f6a54b2d380b2"
+        with mock.patch.dict(doubao_rpc._VERIFIED_IME_SERVICE_BUILDS, clear=False):
+            doubao_rpc._VERIFIED_IME_SERVICE_BUILDS.pop(digest, None)
+            with mock.patch.object(
+                doubao_rpc, "_module_sha256", return_value=digest
+            ):
+                layout = doubao_rpc.DoubaoPhysicalizer._verified_hook_layout(service)
+            self.assertEqual(layout, doubao_rpc._DOUBAO_11112_HOOK_LAYOUT)
+            self.assertIn(
+                layout, doubao_rpc._VERIFIED_FORWARD_ONLY_SIGNATURES
+            )
+
+    def test_signature_inference_fails_closed_on_foreign_binary(self):
+        # A file with no MZ header cannot be a Doubao PE; no guess is made.
+        service = r"C:\Program Files\DoubaoIME\versions\v9.9.9.9\ImeService.exe"
+        with tempfile.TemporaryDirectory() as directory:
+            fake = Path(directory) / "ImeService.exe"
+            fake.write_bytes(b"not a PE" * 64)
+            with mock.patch.object(
+                doubao_rpc.Path, "read_bytes", return_value=fake.read_bytes()
+            ):
+                self.assertIsNone(doubao_rpc._infer_forward_only_layout(service))
+
+    def test_11113_start_uses_verified_forward_and_unloads(self):
+        script = _ready_script()
+        session = mock.Mock()
+        session.create_script.return_value = script
+        self.processes.return_value = [types.SimpleNamespace(pid=46500, name="ImeService.exe")]
+        fake_frida = types.SimpleNamespace(attach=mock.Mock(return_value=session))
+        physicalizer = doubao_rpc.DoubaoPhysicalizer()
+        with mock.patch.dict(sys.modules, {"frida": fake_frida}), mock.patch.object(
+            physicalizer, "_probe_module",
+            return_value=r"C:\Program Files\DoubaoIME\versions\v1.1.1.13\ImeService.exe",
+        ), mock.patch.object(doubao_rpc, "_module_sha256",
+            return_value="18b9ee6f4ace0bbf5d3619c2a8a2c9fa8db8027ba568a6d6960f6a54b2d380b2",
+        ):
+            self.assertTrue(physicalizer.start((0xA3, 0x4C)))
+        source = session.create_script.call_args.args[0]
+        for address in ("7ED410", "7EE81D", "7EE823"):
+            self.assertIn(f"module.base.add(0x{address})", source)
+        self.assertNotIn("consumedStackOffset", source)
+        self.assertEqual(physicalizer.status, "active")
+        physicalizer.stop()
+        script.unload.assert_called_once()
+        session.detach.assert_called_once()
+
     def test_new_build_starts_with_new_layout_and_cleans_up(self):
         script = _ready_script()
         session = mock.Mock()
@@ -690,6 +826,45 @@ class DoubaoPhysicalizerTests(unittest.TestCase):
         timeout = trace.emit.call_args_list[-1]
         self.assertEqual(timeout.kwargs["expected"], 2)
         self.assertEqual(timeout.kwargs["received"], 0)
+
+    def test_marker_timeout_stays_in_trace_without_warning_log(self):
+        # A marker timeout is the EXPECTED case: rewrite #1 in our own process
+        # already clears INJECTED, so the in-process fallback #2 never emits a
+        # marker. It must NOT produce a normal-log WARNING that implies the
+        # Doubao hook failed (see references/注入键观测与排障.md).
+        log = mock.Mock()
+        physicalizer = doubao_rpc.DoubaoPhysicalizer(log=log)
+        # Seed one expectation directly so no timer thread is needed.
+        physicalizer._marker_expectations[7] = {
+            "phase": "down",
+            "expected": 2,
+            "received": 0,
+            "context": {},
+            "timer": mock.Mock(),
+        }
+        with mock.patch.object(doubao_rpc, "_trace") as trace:
+            physicalizer._finish_marker_expectation(7, "timeout")
+        log.assert_not_called()
+        trace.assert_called_once()
+        self.assertEqual(trace.call_args.args[0], "doubao_marker_expectation")
+        self.assertEqual(trace.call_args.kwargs["result"], "timeout")
+        self.assertEqual(trace.call_args.kwargs["expected"], 2)
+
+    def test_marker_confirmation_stays_in_trace_without_info_log(self):
+        log = mock.Mock()
+        physicalizer = doubao_rpc.DoubaoPhysicalizer(log=log)
+        physicalizer._marker_expectations[9] = {
+            "phase": "down",
+            "expected": 2,
+            "received": 2,
+            "context": {},
+            "timer": mock.Mock(),
+        }
+        with mock.patch.object(doubao_rpc, "_trace") as trace:
+            physicalizer._finish_marker_expectation(9, "confirmed")
+        log.assert_not_called()
+        trace.assert_called_once()
+        self.assertEqual(trace.call_args.kwargs["result"], "confirmed")
 
     def test_verified_module_requires_the_installed_doubao_path_and_hash(self):
         with mock.patch.object(
