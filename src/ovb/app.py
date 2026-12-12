@@ -883,6 +883,11 @@ class ChromecastApp:
             ensure_physicalizer=self._ensure_marked_delivery_for_tristate,
             voice_press=self._tristate_voice_press,
             voice_release=self._tristate_voice_release,
+            lwin_up_probe=(
+                physical_key_tristate_windows.lwin_physically_up_probe
+                if token == "lwin"
+                else None
+            ),
         )
         try:
             observer.start()

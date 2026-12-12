@@ -332,6 +332,66 @@ class TriStateTests(unittest.TestCase):
         controller._handle_key_up(win32_keys.VK_CODES["lwin"])
         self.assertEqual(released, [("lctrl", "lalt")])
 
+    def test_lwin_up_watch_releases_a_hold_when_keyup_edge_is_lost(self):
+        """LWin's WM_KEYUP can be swallowed; the up-watch must still release.
+
+        No key-up edge is ever delivered to the controller. The independent
+        probe reports the key physically up, so the watch finishes the hold and
+        lifts exactly the injected tokens (which is what restores ducking).
+        """
+        sender = FakeSender()
+        released = []
+        # Keep reporting "still down" until the test has observed the hold,
+        # then flip to "up". Deterministic regardless of thread timing.
+        probe_up = {"value": False}
+
+        def probe():
+            return probe_up["value"]
+
+        controller = make_controller(
+            sender,
+            hold_threshold=0.01,
+            grace_period=0,
+            lwin_up_watch_first_delay=0.0,
+            lwin_up_watch_interval=0.01,
+            voice_press=lambda tokens: True,
+            voice_release=lambda tokens: released.append(tuple(tokens)) or True,
+            lwin_up_probe=probe,
+        )
+        patch_sender(controller, sender)
+        controller._handle_key_down(win32_keys.VK_CODES["lwin"])
+        deadline = time.monotonic() + 2.0
+        # First wait for the threshold timer to establish the hold, then wait
+        # for the up-watch to finish it without any key-up edge.
+        while time.monotonic() < deadline and not controller.active:
+            time.sleep(0.005)
+        self.assertTrue(controller.active, "hold should have been applied")
+        probe_up["value"] = True
+        while time.monotonic() < deadline and controller.active:
+            time.sleep(0.005)
+        self.assertFalse(controller.active, "up-watch must end the hold")
+        self.assertEqual(released, [("lctrl", "lalt")])
+        # A late key-up edge must not release a second time.
+        controller._handle_key_up(win32_keys.VK_CODES["lwin"])
+        self.assertEqual(released, [("lctrl", "lalt")])
+
+    def test_alt_key_has_no_up_watch(self):
+        """ALT key-up is reliable; it must not pay for the LWin workaround."""
+        sender = FakeSender()
+        controller = make_controller(
+            sender,
+            vk=win32_keys.VK_CODES["lalt"],
+            hold_threshold=0.01,
+            grace_period=0,
+            voice_press=lambda tokens: True,
+            lwin_up_probe=lambda: True,
+        )
+        patch_sender(controller, sender)
+        controller._handle_key_down(win32_keys.VK_CODES["lalt"])
+        time.sleep(0.15)
+        self.assertTrue(controller.active, "ALT hold must stay until real key-up")
+        self.assertIsNone(controller._up_watch_thread)
+
     def test_a_shortcut_of_only_the_watched_key_sends_nothing(self):
         """Nothing is left to send, so the voice path must not be driven."""
 

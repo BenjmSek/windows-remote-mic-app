@@ -4,6 +4,31 @@
 （GPL-3.0-only）的衍生版本，剥离小米 RC003 支持，仅保留 Google Chromecast 链路。
 版本号自 0.2.0 起独立编排，与上游版本号不可比。
 
+## 0.2.10 — 修复左 Win 语音物理键开启音量压制后松开不解除静音
+
+- **现象**：开启音量压制、使用微信输入法时，遥控器语音键按下静音、松开恢复；
+  但把语音物理按键设为左 Win 并靠它语音时，按下静音、松开后静音不解除，
+  需要再随便按一个键才好。同一个物理键改成左 Alt 则正常，豆包输入法也无此问题。
+- **根因**：左 Win 被 Windows 当作开始菜单手势，它的 `WM_KEYUP` 会被系统中的其它
+  低级键盘钩子吞掉。三态状态机收不到这个 key-up 边，就一直停在 `PHASE_HOLD`，
+  永远不会发 KEY_UP，于是 `voice_shortcut_session.apply(KEY_UP)` 里的
+  `restore_playback()` 不被调用，音量压制留下的静音一直挂着。
+  「随便按一个键能解除」是因为第二个键触发了 `hold cancelled` 分支，该分支同样
+  会走释放链路、补上了那个丢失的 key-up。左 Alt 的 key-up 不会被吞，所以正常。
+  证据：`diagnostic-trace.jsonl` 里 `input_physical_state_reconciled
+  reason=stale_raw_lwin_owner age_ms=153421`，即左 Win 的按下状态残留 153 秒未清；
+  `app.log` 中大量 hold 的结局是 `hold cancelled by vk=0xXX` 而非 `hold released`。
+- **修复**（`src/ovb/physical_key_tristate_windows.py`）：仅当被监视的按键是左 Win 时，
+  在 hold 成功后启动一个独立的状态轮询（`lwin_physically_up_probe`）：直接双重读取
+  `GetAsyncKeyState(VK_LWIN)`（不经会被 physicalizer active 状态挡住的
+  `_verified_lwin_is_up`），确认手指已松开且 key-up hook 边迟迟未到时，主动结束 hold
+  并释放补发的按键，从而触发静音恢复。左 Alt / 其它按键路径完全不启用该轮询。
+  所有正常释放出口（真 key-up、第二键取消、stop）都会让该轮询失效，保证不会重复释放。
+  `src/ovb/app.py` 仅在 `voice_physical_key == "lwin"` 时注入 probe。
+- **测试**：`tests/test_physical_key_tristate.py` 新增两例——key-up 边丢失时轮询仍能
+  释放且后续迟到的 key-up 不重复释放；左 Alt 不启用轮询。`test_physical_key_tristate`
+  26 例、`test_voice_shortcut_session` 12 例全绿。
+
 ## 0.2.9 — 解除快捷键自动读取的永久阻塞 + 语音页文字调整
 
 修复「自动读取豆包/微信按住型快捷键」在语音会话收尾后永久读不到正确配置的问题，

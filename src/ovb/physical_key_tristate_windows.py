@@ -47,6 +47,37 @@ HOLD_THRESHOLD_SECONDS = 0.3
 # still buys a post-decision window in which no key has been injected yet.
 GRACE_PERIOD_SECONDS = 0.0
 
+# LWin is special: Windows treats it as the Start-menu gesture, so other
+# low-level hooks can swallow its WM_KEYUP. When that happens a voice hold
+# stays in PHASE_HOLD forever and its playback ducking is never restored. ALT
+# has no such problem. For LWin only, we poll an independent double-checked
+# "physically up" probe and finish the hold ourselves if the key-up hook never
+# arrives. These are conservative: a failed probe never ends a hold.
+_LWIN_UP_WATCH_INTERVAL_SECONDS = 0.05
+_LWIN_UP_WATCH_FIRST_DELAY_SECONDS = 0.12
+
+
+def lwin_physically_up_probe() -> bool:
+    """Double-checked physical LWin-up observation for the hold fallback.
+
+    Deliberately reads the raw async key state directly rather than via
+    ``_verified_lwin_is_up``: that helper refuses to answer while the voice
+    physicalizer hook is active, which is exactly the state during a hold, so
+    it could never end one. Here the physicalizer injects only the *other*
+    shortcut keys, never LWin itself (the watched key is the operator's). A
+    true reading therefore means the operator has really let go of LWin.
+
+    Two consecutive reads (the poll itself repeats them every interval, so a
+    transient/alt-tab glimpse of "up" cannot end a hold) keep this conservative;
+    it only ever ends a hold, never starts or extends one.
+    """
+    vk = win32_keys.VK_CODES["lwin"]
+    if win32_input._real_async_key_state_observation(vk) is not False:
+        return False
+    # Second independent read to reject a transient/alt-tab glimpse of "up".
+    return win32_input._real_async_key_state_observation(vk) is False
+
+
 # The watched key's press lifecycle. GRACE is a real state, not the absence of
 # one: during it nothing has been injected yet, and any other key must cancel
 # the pending shortcut so the native chord reaches Windows untouched.
@@ -126,6 +157,9 @@ class PhysicalKeyTriStateController:
         ensure_physicalizer: Optional[Callable[[], bool]] = None,
         voice_press: Optional[Callable[[Sequence[str]], bool]] = None,
         voice_release: Optional[Callable[[Sequence[str]], bool]] = None,
+        lwin_up_probe: Optional[Callable[[], bool]] = None,
+        lwin_up_watch_first_delay: float = _LWIN_UP_WATCH_FIRST_DELAY_SECONDS,
+        lwin_up_watch_interval: float = _LWIN_UP_WATCH_INTERVAL_SECONDS,
     ) -> None:
         self.vk_code = int(vk_code)
         self.shortcut_tokens: Tuple[str, ...] = tuple(shortcut_tokens)
@@ -143,6 +177,12 @@ class PhysicalKeyTriStateController:
         # second sender. A hold behaves exactly like the BLE voice button.
         self._voice_press = voice_press
         self._voice_release = voice_release
+        # Only the LWin watched key needs the key-up fallback watch. ``None``
+        # disables it entirely (tests and non-Windows callers pass that).
+        self._lwin_up_probe = lwin_up_probe
+        self._lwin_up_watch_first_delay = float(lwin_up_watch_first_delay)
+        self._lwin_up_watch_interval = float(lwin_up_watch_interval)
+        self._is_lwin = int(vk_code) == win32_keys.VK_CODES.get("lwin")
 
         self._lock = threading.Lock()
         self._thread: Optional[threading.Thread] = None
@@ -160,6 +200,11 @@ class PhysicalKeyTriStateController:
         # The exact tokens a successful hold put down. The release lifts
         # these, not whatever the shortcut says right now.
         self._sent_tokens: Tuple[str, ...] = ()
+        # LWin key-up fallback watch. Its token is cancelled by any real edge
+        # (key-up or a second key) so it can never race the normal release and
+        # must never double-release.
+        self._up_watch_token = 0
+        self._up_watch_thread: Optional[threading.Thread] = None
 
     # ``active``/``pending`` stay as readable aliases: the hook thread and the
     # runtime both describe a live hold with them.
@@ -247,6 +292,65 @@ class PhysicalKeyTriStateController:
         self.hold_started_at = 0.0
         self._deadline = 0.0
         self._timer_token += 1
+        # Invalidate any LWin key-up watch so a late poll cannot release a
+        # hold that a normal edge already ended.
+        self._up_watch_token += 1
+
+    def _start_lwin_up_watch(self) -> None:
+        """Poll the physical LWin state until a real key-up edge lands.
+
+        Only called after a hold was successfully applied AND the watched key
+        is LWin. Uses an independent double-checked probe rather than the
+        hook's WM_KEYUP, which Windows/other hooks may swallow for LWin. Every
+        normal release path bumps ``_up_watch_token``, so this watcher exits
+        the moment the true edge is seen and never releases twice.
+        """
+        if not self._is_lwin or self._lwin_up_probe is None:
+            return
+        with self._lock:
+            token = self._up_watch_token
+        thread = threading.Thread(
+            target=self._run_lwin_up_watch,
+            args=(token,),
+            name="remote-mic-lwin-up-watch",
+            daemon=True,
+        )
+        self._up_watch_thread = thread
+        thread.start()
+
+    def _run_lwin_up_watch(self, token: int) -> None:
+        probe = self._lwin_up_probe
+        if probe is None:
+            return
+        # Let the operator's physical key-up edge arrive first; the watch is
+        # a safety net, not the primary release path.
+        time.sleep(self._lwin_up_watch_first_delay)
+        while not self._stop.is_set():
+            with self._lock:
+                if token != self._up_watch_token or self.phase != PHASE_HOLD:
+                    return
+            try:
+                up = bool(probe())
+            except Exception:  # a failed probe must never end a hold
+                up = False
+            if not up:
+                time.sleep(self._lwin_up_watch_interval)
+                continue
+            # Claim the hold before releasing: a real key-up edge arriving in
+            # this instant must see PHASE_IDLE and do nothing.
+            with self._lock:
+                if token != self._up_watch_token or self.phase != PHASE_HOLD:
+                    return
+                self.phase = PHASE_IDLE
+                self._up_watch_token += 1
+                self.hold_started_at = 0.0
+                self._deadline = 0.0
+            self._release_injected_keys()
+            self._log(
+                "physical key tri-state: hold released by LWin up-watch "
+                "(key-up edge was not observed)"
+            )
+            return
 
     def _fallback_pump(self) -> None:
         try:
@@ -480,6 +584,10 @@ class PhysicalKeyTriStateController:
             self.vk_code,
             "+".join(self.shortcut_tokens),
         )
+        # LWin's WM_KEYUP can be swallowed by other low-level hooks; watch the
+        # physical state ourselves so the hold still ends (and ducking is
+        # restored) even when that edge never reaches our hook.
+        self._start_lwin_up_watch()
 
     def _handle_key_down(self, vk_code: int) -> None:
         """Return True when the caller must keep the event from the system."""
@@ -497,6 +605,7 @@ class PhysicalKeyTriStateController:
             # was injected yet, so the chord is still purely physical and
             # Windows sees exactly ``watched key + this key``.
             self._timer_token += 1
+            self._up_watch_token += 1
             was_active = self.phase == PHASE_HOLD
             self.phase = PHASE_IDLE
             self._deadline = 0.0
@@ -513,6 +622,7 @@ class PhysicalKeyTriStateController:
             return
         with self._lock:
             self._timer_token += 1
+            self._up_watch_token += 1
             was_active = self.phase == PHASE_HOLD
             self.phase = PHASE_IDLE
             self.hold_started_at = 0.0
