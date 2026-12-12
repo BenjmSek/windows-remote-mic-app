@@ -778,9 +778,14 @@ class ChromecastApp:
                     )
                     return False
             action = shortcut.controller.on_mic_button_pressed()
+            # The physical-key tri-state hold only injects the provider hotkey;
+            # it owns no audio stream and no record_audio_result() will follow.
+            # Tell the session so cleanup resolves to NOT_TESTED instead of a
+            # finishing state that has no reset exit.
             delivered = shortcut.apply(
                 action,
                 tokens_override=tokens,
+                expect_audio_result=False,
             )
             if not delivered:
                 shortcut.controller.cancel_pending()

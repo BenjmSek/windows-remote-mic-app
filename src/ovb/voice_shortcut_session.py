@@ -75,6 +75,11 @@ class VoiceShortcutSession:
         self.runtime_lock = threading.Lock()
         self.runtime_generation: Optional[int] = None
         self.runtime_audio_finished = False
+        # A hold that only injects the provider's hotkey (e.g. the physical-key
+        # tri-state path) owns no audio result. Such a session must resolve to
+        # NOT_TESTED on cleanup instead of waiting forever for a
+        # record_audio_result() that will never arrive.
+        self.runtime_audio_expected = True
         self.runtime_pcm_frames = 0
         self.runtime_cleanup_result: Optional[bool] = None
         self.runtime_backend: Optional[str] = None
@@ -119,11 +124,15 @@ class VoiceShortcutSession:
 
 
     def begin_runtime(
-        self, backend: str = _VOICE_HOTKEY_BACKEND_WETYPE
+        self,
+        backend: str = _VOICE_HOTKEY_BACKEND_WETYPE,
+        *,
+        expect_audio_result: bool = True,
     ) -> None:
         with self.runtime_lock:
             self.runtime_generation = None
             self.runtime_audio_finished = False
+            self.runtime_audio_expected = bool(expect_audio_result)
             self.runtime_pcm_frames = 0
             self.runtime_cleanup_result = None
             self.runtime_backend = backend
@@ -179,6 +188,12 @@ class VoiceShortcutSession:
     def _finished_result_locked(self) -> str:
         if self.runtime_cleanup_result is False:
             return bridge_runtime_status.VOICE_RUNTIME_HOST_STOP_FAILED
+        # A session that never expected an audio result (the physical-key
+        # tri-state hold only injects the provider hotkey) has nothing to wait
+        # for once cleanup succeeded. Resolving to NOT_TESTED here prevents a
+        # permanent finishing state that no record_audio_result() can clear.
+        if self.runtime_cleanup_result is True and not self.runtime_audio_expected:
+            return bridge_runtime_status.VOICE_RUNTIME_NOT_TESTED
         if self.runtime_cleanup_result is None or not self.runtime_audio_finished:
             return bridge_runtime_status.VOICE_RUNTIME_FINISHING
         if self.runtime_pcm_frames <= 0:
@@ -278,6 +293,7 @@ class VoiceShortcutSession:
         backend_override: Optional[str] = None,
         tokens_override: Optional[Tuple[str, ...]] = None,
         cancelled=None,
+        expect_audio_result: bool = True,
     ) -> bool:
         backend = backend_override or self.services.configured_backend()
         tokens = tokens_override or (
@@ -367,7 +383,7 @@ class VoiceShortcutSession:
                             "Doubao voice physicalizer not ready on first "
                             "press; input-profile switch (拉起输入法) still runs"
                         )
-                self.begin_runtime(backend)
+                self.begin_runtime(backend, expect_audio_result=expect_audio_result)
             if backend == _VOICE_HOTKEY_BACKEND_DOUBAO:
                 try:
                     expected_markers = len(

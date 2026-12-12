@@ -6464,37 +6464,24 @@ def build(
             self._request_voice_program_options_refresh()
 
         def _voice_hotkey_refresh_blocked(self, *, refresh_runtime: bool) -> bool:
-            blocked_states = {
-                bridge_runtime_status.VOICE_RUNTIME_ACTIVE,
-                bridge_runtime_status.VOICE_RUNTIME_FINISHING,
-            }
-            if self._selected_voice_program_is(voice_program_manager.VOICE_PROGRAM_WETYPE):
-                blocked_states.update({
-                    bridge_runtime_status.VOICE_RUNTIME_MIC_CONFIRMED,
-                    bridge_runtime_status.VOICE_RUNTIME_RECEIVING_AUDIO,
-                })
-            if (
-                self._settings_save_busy
-                or self._remote_selection_busy
-                or self._voice_settings_write_start_blocked()
-                or self._get_input_capture_in_use()
-                or self._voice_runtime_state
-                in blocked_states
-            ):
-                return True
+            # 读取语音程序（豆包/搜狗/微信）配置并写回本程序快捷键设置，只和
+            # "正在写设置 / 遥控器选择中 / 按键捕获中 / 程序退出中" 这类真实写冲突
+            # 有关。语音运行时的 active / finishing（含微信 mic_confirmed /
+            # receiving_audio）不再参与判断：读配置文件和写本程序配置字段都是纯
+            # JSON 操作，与正在收尾的语音会话没有资源冲突。
+            #
+            # 之前把 finishing 列为阻塞条件，而 disable_audio_sending 下 finishing
+            # 没有复位出口（record_audio_result 被跳过），会永久卡住自动读取；
+            # 读写快捷键配置并不需要等它复位。
+            # 保留 _refresh_bridge_status() 调用以维持桥接 UI 状态刷新副作用，
+            # 但不再把它的结果当作读写快捷键的门槛。
             if refresh_runtime:
-                bridge_running = self._refresh_bridge_status()
-                if bridge_running is None or (
-                    bridge_running and self._bridge_connection_state == "unknown"
-                ):
-                    return True
+                self._refresh_bridge_status()
             return bool(
                 self._settings_save_busy
                 or self._remote_selection_busy
                 or self._voice_settings_write_start_blocked()
                 or self._get_input_capture_in_use()
-                or self._voice_runtime_state
-                in blocked_states
             )
 
         def _voice_hotkey_load_target(self) -> tuple:
@@ -6621,7 +6608,7 @@ def build(
                 return
             if self._voice_hotkey_refresh_blocked(refresh_runtime=True):
                 self._set_status_message(
-                    "当前正在录入、保存、说话或收尾，本次未刷新语音按键。",
+                    "当前正在录入、保存或捕获按键，本次未刷新语音按键。",
                     self._VOICE_PAGE_INDEX,
                 )
                 self._finish_voice_hotkey_operation()

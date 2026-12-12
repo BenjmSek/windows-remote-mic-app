@@ -3172,15 +3172,30 @@ class SettingsControllerTests(unittest.TestCase):
         self.assertEqual(controller.voiceHotkeySaveState, "retry")
         self.assertFalse(controller.voiceHotkeyBusy)
 
-    def test_wetype_refresh_does_not_open_during_confirmed_mic_or_audio(self):
+    def test_wetype_refresh_opens_during_confirmed_mic_or_audio(self):
+        # 读微信配置 + 写本程序快捷键与实际语音会话无资源冲突，mic_confirmed /
+        # receiving_audio 不再阻塞快捷键刷新。
         for state in (bridge_runtime_status.VOICE_RUNTIME_MIC_CONFIRMED, bridge_runtime_status.VOICE_RUNTIME_RECEIVING_AUDIO):
             with self.subTest(state=state):
                 controller, _ = self._make_controller()
                 controller.selectedVoiceProgramIndex = 2
                 self._voice_hotkey_read_mock.reset_mock()
-                controller._voice_runtime_state = state
-                controller.refreshVoiceHotkeyFromProvider()
-                self._voice_hotkey_read_mock.assert_not_called()
+                self._voice_hotkey_read_mock.side_effect = None
+                self._voice_hotkey_read_mock.return_value = (
+                    qt_settings_app.voice_hotkey_sync_windows.VoiceHotkeySyncResult(
+                        "wetype", True, "read", "lctrl+lwin", "read",
+                    )
+                )
+
+                def refresh_runtime(current=state):
+                    controller._voice_runtime_state = current
+                    return True
+
+                with mock.patch.object(
+                    controller, "_refresh_bridge_status", side_effect=refresh_runtime,
+                ):
+                    controller.refreshVoiceHotkeyFromProvider()
+                self._voice_hotkey_read_mock.assert_called_once()
 
     def test_wetype_refresh_runtime_update_cancels_worker(self):
         controller, _ = self._make_controller()
@@ -3205,34 +3220,12 @@ class SettingsControllerTests(unittest.TestCase):
         self.assertEqual(controller.statusMessage, "existing voice result")
         self._voice_hotkey_read_mock.assert_not_called()
 
-    def test_refresh_is_blocked_while_capturing_or_voice_is_active(self):
+    def test_refresh_is_blocked_only_while_saving_or_capturing(self):
+        # 只有真实的写冲突（保存设置 / 按键捕获）才阻塞快捷键刷新。
+        # 语音运行时的 speaking/finishing 不再阻塞读配置写设置。
         blockers = (
-            (
-                "saving",
-                lambda controller: controller._set_settings_save_busy(True),
-            ),
-            (
-                "capture",
-                lambda controller: controller._set_input_operation_state(
-                    "hotkey", "active"
-                ),
-            ),
-            (
-                "speaking",
-                lambda controller: setattr(
-                    controller,
-                    "_voice_runtime_state",
-                    bridge_runtime_status.VOICE_RUNTIME_ACTIVE,
-                ),
-            ),
-            (
-                "finishing",
-                lambda controller: setattr(
-                    controller,
-                    "_voice_runtime_state",
-                    bridge_runtime_status.VOICE_RUNTIME_FINISHING,
-                ),
-            ),
+            ("saving", lambda controller: controller._set_settings_save_busy(True)),
+            ("capture", lambda controller: controller._set_input_operation_state("hotkey", "active")),
         )
 
         for name, block in blockers:
@@ -3247,10 +3240,17 @@ class SettingsControllerTests(unittest.TestCase):
                 self.assertFalse(controller.voiceHotkeyBusy)
                 self._voice_hotkey_read_mock.assert_not_called()
 
-    def test_refresh_rechecks_runtime_before_starting_provider_read(self):
+    def test_refresh_reads_provider_even_while_voice_is_active(self):
+        # 语音 active 只读配置/写设置无冲突，不再阻塞自动读取。
         controller, _ = self._make_controller()
         controller.selectedVoiceProgramIndex = 1
         self._voice_hotkey_read_mock.reset_mock()
+        self._voice_hotkey_read_mock.side_effect = None
+        self._voice_hotkey_read_mock.return_value = (
+            qt_settings_app.voice_hotkey_sync_windows.VoiceHotkeySyncResult(
+                "sogou", True, "read", "lctrl+lalt", "read from Sogou",
+            )
+        )
 
         def refresh_runtime():
             controller._voice_runtime_state = (
@@ -3265,10 +3265,70 @@ class SettingsControllerTests(unittest.TestCase):
         ):
             controller.refreshVoiceHotkeyFromProvider()
 
-        self.assertFalse(controller.voiceHotkeyBusy)
-        self._voice_hotkey_read_mock.assert_not_called()
+        self._voice_hotkey_read_mock.assert_called_once()
 
-    def test_refresh_fails_closed_when_live_runtime_cannot_be_read(self):
+    def test_refresh_reads_and_writes_while_voice_is_finishing(self):
+        # 回归：disable_audio_sending 下 finishing 没有复位出口，曾永久阻塞
+        # 自动读取。快捷键配置是纯 JSON 读写，不应被 finishing 卡住。
+        controller, _ = self._make_controller()
+        controller.selectedVoiceProgramIndex = 1
+        self._voice_hotkey_read_mock.reset_mock()
+        self._voice_hotkey_read_mock.side_effect = None
+        self._voice_hotkey_read_mock.return_value = (
+            qt_settings_app.voice_hotkey_sync_windows.VoiceHotkeySyncResult(
+                "sogou", True, "read", "lctrl+lalt", "read from Sogou",
+            )
+        )
+
+        def refresh_runtime():
+            controller._voice_runtime_state = (
+                bridge_runtime_status.VOICE_RUNTIME_FINISHING
+            )
+            return True
+
+        with mock.patch.object(
+            controller, "_refresh_bridge_status", side_effect=refresh_runtime,
+        ), mock.patch.object(controller, "_persist_voice_settings", return_value=True) as persist:
+            controller.refreshVoiceHotkeyFromProvider()
+
+        self._voice_hotkey_read_mock.assert_called_once()
+        self.assertEqual(controller.holdVoiceHotkeyText, "lctrl+lalt")
+        persist.assert_called_once()
+
+    def test_refresh_unblocks_when_stale_cached_runtime_state_has_recovered(self):
+        controller, _ = self._make_controller()
+        controller.selectedVoiceProgramIndex = 1
+        self._voice_hotkey_read_mock.reset_mock()
+        self._voice_hotkey_read_mock.side_effect = None
+        self._voice_hotkey_read_mock.return_value = (
+            qt_settings_app.voice_hotkey_sync_windows.VoiceHotkeySyncResult(
+                "sogou", True, "read", "lctrl+lalt", "read from Sogou",
+            )
+        )
+        # 缓存标志卡在 ACTIVE（陈旧值），但真实运行时早已复位。
+        controller._voice_runtime_state = (
+            bridge_runtime_status.VOICE_RUNTIME_ACTIVE
+        )
+        # 刷新时把标志复位成 not_tested——旧代码先判旧值直接 return，
+        # 永远走不到这次刷新；新代码先刷新再判，应当解除阻塞并读取。
+        def refresh_runtime():
+            controller._voice_runtime_state = (
+                bridge_runtime_status.VOICE_RUNTIME_NOT_TESTED
+            )
+            return True
+
+        with mock.patch.object(
+            controller,
+            "_refresh_bridge_status",
+            side_effect=refresh_runtime,
+        ):
+            controller.refreshVoiceHotkeyFromProvider()
+
+        self._voice_hotkey_read_mock.assert_called_once()
+
+    def test_refresh_reads_even_when_live_runtime_cannot_be_read(self):
+        # 读不到桥接运行状态不应阻塞快捷键配置读写：读豆包/搜狗配置和写本程序
+        # 配置都是纯文件操作，与桥接进程是否可查询无关。
         controller, _ = self._make_controller()
         controller.selectedVoiceProgramIndex = 1
         self._voice_hotkey_read_mock.reset_mock()
@@ -3280,13 +3340,12 @@ class SettingsControllerTests(unittest.TestCase):
         ):
             controller.refreshVoiceHotkeyFromProvider()
 
-        self.assertFalse(controller.voiceHotkeyBusy)
-        self._voice_hotkey_read_mock.assert_not_called()
+        self._voice_hotkey_read_mock.assert_called_once()
 
-    def test_refresh_discards_result_when_voice_starts_during_provider_read(self):
+    def test_refresh_keeps_result_when_voice_starts_during_provider_read(self):
+        # 读配置期间语音进入 active 也不丢弃结果：写快捷键配置与语音会话无冲突。
         controller, _ = self._make_controller()
         controller.selectedVoiceProgramIndex = 1
-        previous = controller.holdVoiceHotkeyText
         controller._set_voice_hotkey_busy(True)
         result = qt_settings_app.voice_hotkey_sync_windows.VoiceHotkeySyncResult(
             "sogou",
@@ -3309,10 +3368,9 @@ class SettingsControllerTests(unittest.TestCase):
         ), mock.patch.object(controller, "_persist_voice_settings") as persist:
             controller._on_voice_hotkey_refresh_ready(True, True, result)
 
-        self.assertEqual(controller.holdVoiceHotkeyText, previous)
+        self.assertEqual(controller.holdVoiceHotkeyText, "lctrl+lshift+f9")
         self.assertFalse(controller.voiceHotkeyBusy)
-        self.assertIn("本次未刷新语音按键", controller.statusMessage)
-        persist.assert_not_called()
+        persist.assert_called_once()
 
     def test_voice_program_options_keep_missing_apps_and_mark_them(self):
         controller, _ = self._make_controller()

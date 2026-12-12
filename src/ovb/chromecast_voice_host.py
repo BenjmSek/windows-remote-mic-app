@@ -763,9 +763,13 @@ class VoiceHost:
             services.set_active(False)
             if released and (self._toggle is not None or self.provider in {
                     "sogou", voice_program_manager.VOICE_PROGRAM_CHATTERFLY,
-                }) and self.failure_result is None:
+                } or self._audio_sending_disabled) and self.failure_result is None:
                 # Do not leave the settings page stuck in ACTIVE, or claim that
                 # a provider recognized audio merely because a shortcut was delivered.
+                # 关闭音频发送时没有音频结果可判定（record_audio_result 在
+                # _audio_sending_disabled 下被跳过），也没有音频要等；若不在成功
+                # 释放后复位，voice_runtime_state 会永久停在 finishing，进而永久
+                # 阻塞快捷键自动读取。此处与搜狗/Chatterfly 一样复位成 NOT_TESTED。
                 services.set_result(status.VOICE_RUNTIME_NOT_TESTED)
             if released and self.engaged:
                 if (self.failure_result is None and self._toggle is None

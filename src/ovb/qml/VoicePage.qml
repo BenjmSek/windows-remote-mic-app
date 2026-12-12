@@ -93,7 +93,10 @@ Item {
         && !root.configurationWriteBusy
         && !root.voiceHotkeyRecording
         && !SettingsController.inputCaptureInUse
-        && !root.voiceHotkeyRuntimeBusy
+        // 读输入法配置 + 写本程序快捷键字段是纯配置操作，与正在进行的语音
+        // 会话无关。语音运行时卡在 finishing（disable_audio_sending 下没有
+        // 复位出口）时不能再把"自动读取"按钮置灰，否则永远读不到正确配置。
+        // 与后端 _voice_hotkey_refresh_blocked 的解耦保持一致。
     readonly property bool endpointPreflightBusy:
         SettingsController.endpointPreflightBusy
     readonly property bool configurationWriteBusy:
@@ -919,8 +922,8 @@ Item {
                     titleText: qsTr("语音物理按键")
                     descriptionText: root.voicePhysicalKeyError.length > 0
                         ? root.voicePhysicalKeyError
-                        : qsTr("只接收单一的功能键")
-                    descriptionNeverElide: true
+                        : qsTr("仅语音按键内单一功能键")
+                    descriptionNeverElide: false
                     stateText: root.voicePhysicalKeyRecording
                         ? SettingsController.hotkeyCaptureReady
                             ? qsTr("录入中") : qsTr("准备中")
@@ -957,7 +960,7 @@ Item {
                                 color: root.voicePhysicalKeyRecording
                                     ? tokens.accent : tokens.textPrimary
                                 placeholderText: qsTr("未设置")
-                                Accessible.name: qsTr("语音物理按键，只接收单一的功能键")
+                                Accessible.name: qsTr("语音物理按键，仅语音按键内单一功能键")
                                 Keys.onEscapePressed: root.stopVoicePhysicalKeyCapture(
                                     "escape_pressed")
                                 onActiveFocusChanged: {

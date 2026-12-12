@@ -822,10 +822,10 @@ class SelectionControllerTests(unittest.TestCase):
         from PySide6.QtTest import QTest
         from ovb import bridge_runtime_status
         app = QCoreApplication.instance() or QCoreApplication([])
+        # 语音 active/finishing 不再阻塞快捷键配置读写（纯 JSON 操作），
+        # 已从 busy 列表移除；真实写冲突仍会延迟并合并读取。
         for field, busy in (
             ("_settings_save_busy", True),
-            ("_voice_runtime_state", bridge_runtime_status.VOICE_RUNTIME_ACTIVE),
-            ("_voice_runtime_state", bridge_runtime_status.VOICE_RUNTIME_FINISHING),
             ("_bridge_launch_phase", "starting"),
             ("_input_operation_phase", "active"),
         ):
@@ -936,7 +936,7 @@ class SelectionControllerTests(unittest.TestCase):
                     self.assertEqual(controller.holdVoiceHotkeyText, "ralt+u")
                     self._voice_hotkey_read_mock.assert_called_once_with(provider)
 
-    def test_automatic_result_during_voice_is_deferred_and_refreshed_when_idle(self):
+    def test_automatic_result_is_kept_even_if_voice_becomes_active_during_read(self):
         from PySide6.QtCore import QCoreApplication
         from ovb import bridge_runtime_status, voice_hotkey_sync_windows
         app = QCoreApplication.instance() or QCoreApplication([])
@@ -947,15 +947,10 @@ class SelectionControllerTests(unittest.TestCase):
         self._voice_hotkey_read_mock.side_effect = read
         with mock.patch.object(controller, "_refresh_bridge_status", return_value=False):
             controller.useRemoteDevice(B)
-            self._wait_for_qt(app, lambda: self._voice_hotkey_read_mock.called,
-                              "automatic read did not start")
-            self.assertEqual(controller.holdVoiceHotkeyText, "rctrl+rshift+0")
-            self.assertIsNotNone(controller._voice_hotkey_load_pending)
-            self._voice_hotkey_read_mock.side_effect = None
-            controller._voice_runtime_state = bridge_runtime_status.VOICE_RUNTIME_NOT_TESTED
             self._wait_for_qt(app, lambda: controller.holdVoiceHotkeyText == "rshift+i",
-                              "busy result did not refresh after voice ended")
-        self.assertEqual(self._voice_hotkey_read_mock.call_count, 2)
+                              "automatic read result was discarded during voice")
+        # 语音变 active 不再导致结果丢弃/重试，读一次即写入。
+        self.assertEqual(self._voice_hotkey_read_mock.call_count, 1)
 
     def test_failed_switch_shortcut_read_preserves_saved_bytes_and_does_not_retry(self):
         from PySide6.QtCore import QCoreApplication

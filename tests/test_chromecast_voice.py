@@ -437,6 +437,21 @@ class HostTests(unittest.TestCase):
         self.host.decoder.handle_audio.assert_not_called()
         self.owner._voice_audio.writer.submit.assert_not_called()
 
+    def test_disable_audio_sending_resets_voice_result_on_release(self):
+        # 关闭音频发送时没有音频结果可判定（record_audio_result 被跳过）。
+        # 释放后必须显式复位 NOT_TESTED，否则 voice_runtime_state 永久卡在
+        # finishing，进而永久阻塞快捷键自动读取。
+        self.owner._config["disable_audio_sending"] = True
+        self.owner._config["voice_program"] = {"provider": "doubao_ime"}
+        self.host._start_host(1)
+        self.assertTrue(self.host.engaged)
+        self.assertTrue(self.host._audio_sending_disabled)
+        self.owner._set_runtime_voice_result.reset_mock()
+        self.assertTrue(self.host._stop_host())
+        self.owner._set_runtime_voice_result.assert_any_call(
+            "not_tested"
+        )
+
     def test_service_start_does_not_install_keyboard_mouse_or_foreground_hooks(self):
         user32 = mock.Mock()
         with mock.patch.object(ctypes, "windll", SimpleNamespace(user32=user32), create=True), \

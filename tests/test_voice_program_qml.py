@@ -676,10 +676,13 @@ controller.shutdownBackgroundTasks()''',
         self.assertTrue(data["refresh_state"]["enabled"])
         self.assertEqual(data["managed_hotkey_state"], "自动识别")
         self.assertFalse(data["refresh_state"]["saving_enabled"])
-        self.assertFalse(data["refresh_state"]["active_enabled"])
-        self.assertFalse(data["refresh_state"]["mic_confirmed_enabled"])
-        self.assertFalse(data["refresh_state"]["receiving_audio_enabled"])
-        self.assertFalse(data["refresh_state"]["finishing_enabled"])
+        # 读输入法配置 + 写本程序快捷键字段与语音会话无关，四种语音运行态
+        # 都不应再把"自动读取"按钮置灰（finishing 在 disable_audio_sending
+        # 下没有复位出口，曾导致按钮永久不可用）。
+        self.assertTrue(data["refresh_state"]["active_enabled"])
+        self.assertTrue(data["refresh_state"]["mic_confirmed_enabled"])
+        self.assertTrue(data["refresh_state"]["receiving_audio_enabled"])
+        self.assertTrue(data["refresh_state"]["finishing_enabled"])
         self.assertEqual(data["hotkey_cancel"]["recording_prompt"], "请按快捷键")
         self.assertFalse(data["hotkey_cancel"]["recording"])
         self.assertEqual(

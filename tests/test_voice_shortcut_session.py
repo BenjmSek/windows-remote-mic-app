@@ -95,6 +95,37 @@ class VoiceResultTests(unittest.TestCase):
         session.record_audio_result(303)
         services.set_result.assert_called_with(status.VOICE_RUNTIME_SUCCESS, provider="doubao_ime")
 
+    def test_no_audio_expectation_resolves_to_not_tested_not_finishing(self):
+        # 三态物理按键只注入快捷键、不接管音频，不会有 record_audio_result()。
+        # cleanup 成功后必须直接发布 NOT_TESTED，不能停在 finishing（无复位出口）。
+        for backend in (
+            shortcut._VOICE_HOTKEY_BACKEND_DOUBAO,
+            shortcut._VOICE_HOTKEY_BACKEND_WETYPE,
+        ):
+            with self.subTest(backend=backend):
+                session, services = self.make_session(backend)
+                session.runtime_audio_expected = False
+                session.on_cleanup(7, True)
+                services.set_result.assert_called_once_with(
+                    status.VOICE_RUNTIME_NOT_TESTED,
+                    provider=session.provider_for_backend(backend),
+                )
+                # 迟到的音频结果也不能把它改回其它状态。
+                services.reset_mock()
+                session.record_audio_result(303)
+                # record_audio_result 会重算：无音频预期时 cleanup 已完成，
+                # 结果仍应是 NOT_TESTED 之类终态，绝不能回到 finishing。
+                published = services.set_result.call_args.args[0]
+                self.assertNotEqual(published, status.VOICE_RUNTIME_FINISHING)
+
+    def test_begin_runtime_resets_audio_expectation(self):
+        session, _ = self.make_session()
+        session.runtime_audio_expected = False
+        session.begin_runtime(expect_audio_result=True)
+        self.assertTrue(session.runtime_audio_expected)
+        session.begin_runtime(expect_audio_result=False)
+        self.assertFalse(session.runtime_audio_expected)
+
 
 class VoiceInputProfileModeTests(unittest.TestCase):
     """The dropdown mode is resolved fresh on every key press."""

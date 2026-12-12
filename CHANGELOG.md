@@ -4,6 +4,39 @@
 （GPL-3.0-only）的衍生版本，剥离小米 RC003 支持，仅保留 Google Chromecast 链路。
 版本号自 0.2.0 起独立编排，与上游版本号不可比。
 
+## 0.2.9 — 解除快捷键自动读取的永久阻塞 + 语音页文字调整
+
+修复「自动读取豆包/微信按住型快捷键」在语音会话收尾后永久读不到正确配置的问题，
+并调整语音页「语音物理按键」一行的说明文字。
+
+- **解除自动读取的两道阻塞门**：此前只要语音运行时处于 `active` / `finishing`
+  （微信还包括 `mic_confirmed` / `receiving_audio`），刷新快捷键就会被拦下。而关闭音频
+  发送（`disable_audio_sending`）时 `finishing` 没有复位出口，导致按钮永久失效、永远读到
+  上一次的旧值。读输入法配置 + 写本程序快捷键字段都是纯 JSON 操作，与正在收尾的语音
+  会话没有资源冲突，因此不再把运行时状态当作读写门槛。
+  - 后端 `src/ovb/settings_qt_classes.py` 的 `_voice_hotkey_refresh_blocked()` 只保留真实
+    写冲突（设置保存中 / 遥控器选择中 / 按键捕获中 / 程序退出中）。
+  - 前端 `src/ovb/qml/VoicePage.qml` 的 `voiceHotkeyRefreshEnabled` 同步移除
+    `voiceHotkeyRuntimeBusy`，否则按钮置灰、`onClicked` 根本不触发（只改后端不够）。
+- **修复 `finishing` 永久卡住的根因**：关闭音频发送时 `record_audio_result()` 被跳过，
+  `runtime_audio_finished` 永远置不上，三态物理按键路径又没有 host close / Chatterfly
+  复位出口，状态机永久停在 `finishing`。
+  - `src/ovb/voice_shortcut_session.py` 新增 `runtime_audio_expected` 标志：
+    `begin_runtime(..., expect_audio_result=False)` 与 `apply(..., expect_audio_result=False)`
+    用于「只注入快捷键、不接管音频」的三态物理按键路径；cleanup 成功后直接发布
+    `NOT_TESTED`，不再等一个永远不会来的音频结果。
+  - `src/ovb/app.py` 的三态 press 调用传 `expect_audio_result=False`。
+  - `src/ovb/chromecast_voice_host.py`：关闭音频发送时，成功释放后同样复位成
+    `NOT_TESTED`，避免永久停在 `finishing`。
+  - 复测：重启并触发语音物理键后，共享内存 `voice_runtime_state=not_tested`，不再卡 `finishing`。
+- **语音页文字调整**：`src/ovb/qml/VoicePage.qml` 的「语音物理按键」说明由
+  `只接收单一的功能键` 改为 `仅语音按键内单一功能键`，并同步无障碍名称；
+  `descriptionNeverElide` 改为 `false`，使状态列/按钮对齐其它设置行。
+- **测试契约更新**：`test_voice_shortcut_session.py` / `test_voice_program_qml.py` /
+  `test_remote_selection.py` / `test_qt_settings_app.py` / `test_chromecast_voice.py`
+  同步新行为（四种运行态均允许刷新、无音频预期解析为 `NOT_TESTED`、语音中读到结果不再丢弃）。
+  本机跑测时 12 处失败均为环境缺少 `PySide6`（QML 子进程探测所需），非本次改动回归。
+
 ## 0.2.8 — 修正 v1.1.3.7 hook 落点 + 适配微信输入法 3.x
 
 修正 v0.2.7 的一处适配错误：当时用「entry 签名唯一命中」选回调，选中的 `0x829710`
